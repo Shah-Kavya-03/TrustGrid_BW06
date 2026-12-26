@@ -1,0 +1,499 @@
+import { prisma } from "@/lib/database/prisma";
+import { getActiveOrganization } from "@/lib/organization";
+import { parseJsonArray } from "@/lib/utils";
+import { calculateAssetRisk, calculateVendorRisk } from "@/compliance-engine/risk/riskScorer";
+import { runComplianceAssessment } from "@/compliance-engine/assessment/assessmentEngine";
+import { buildRemediationsFromFindings } from "@/compliance-engine/recommendations/recommendationEngine";
+import { detectBaselineDrift } from "@/compliance-engine/drift/driftDetector";
+import type {
+  DataAssetDTO,
+  VendorDTO,
+  RiskFactor,
+  RiskLevel,
+  FrameworkScore,
+  DashboardData,
+  AssessmentFindingDTO,
+  RemediationActionDTO,
+  DriftEventDTO,
+} from "@/types";
+
+export function toAssetDTO(asset: {
+  id: string;
+  organizationId: string;
+  assetName: string;
+  description: string;
+  department: string;
+  dataCategory: string;
+  dataFields: string;
+  processingPurpose: string;
+  collectionMethod: string;
+  storageLocation: string;
+  retentionPeriod: string;
+  retentionMonths: number;
+  logRetentionDays: number;
+  estimatedRecords: number;
+  dataOwner: string;
+  thirdPartySharing: boolean;
+  linkedVendorIds: string;
+  encryptionEnabled: boolean;
+  accessControlEnabled: boolean;
+  loggingEnabled: boolean;
+  consentStatus: string;
+  evidenceAvailable: boolean;
+  expectedEncryption: boolean;
+  expectedAccessControl: boolean;
+  expectedLogging: boolean;
+  expectedLogRetention: number;
+  riskScore: number;
+  riskLevel: string;
+  riskFactorsJson: string;
+  createdAt: Date;
+  updatedAt: Date;
+}): DataAssetDTO {
+  return {
+    id: asset.id,
+    organizationId: asset.organizationId,
+    assetName: asset.assetName,
+    description: asset.description,
+    department: asset.department,
+    dataCategory: asset.dataCategory,
+    dataFields: parseJsonArray<string>(asset.dataFields),
+    processingPurpose: asset.processingPurpose,
+    collectionMethod: asset.collectionMethod,
+    storageLocation: asset.storageLocation,
+    retentionPeriod: asset.retentionPeriod,
+    retentionMonths: asset.retentionMonths,
+    logRetentionDays: asset.logRetentionDays,
+    estimatedRecords: asset.estimatedRecords,
+    dataOwner: asset.dataOwner,
+    thirdPartySharing: asset.thirdPartySharing,
+    linkedVendorIds: parseJsonArray<string>(asset.linkedVendorIds),
+    encryptionEnabled: asset.encryptionEnabled,
+    accessControlEnabled: asset.accessControlEnabled,
+    loggingEnabled: asset.loggingEnabled,
+    consentStatus: asset.consentStatus,
+    evidenceAvailable: asset.evidenceAvailable,
+    expectedEncryption: asset.expectedEncryption,
+    expectedAccessControl: asset.expectedAccessControl,
+    expectedLogging: asset.expectedLogging,
+    expectedLogRetention: asset.expectedLogRetention,
+    riskScore: asset.riskScore,
+    riskLevel: asset.riskLevel as RiskLevel,
+    riskFactors: parseJsonArray<RiskFactor>(asset.riskFactorsJson),
+    createdAt: asset.createdAt.toISOString(),
+    updatedAt: asset.updatedAt.toISOString(),
+  };
+}
+
+export function toVendorDTO(vendor: {
+  id: string;
+  organizationId: string;
+  vendorName: string;
+  category: string;
+  services: string;
+  personalDataAccessed: string;
+  dataSharingPurpose: string;
+  processingLocation: string;
+  contractStatus: string;
+  securityAssessmentStatus: string;
+  encryptionEnabled: boolean;
+  accessControlEnabled: boolean;
+  lastAssessmentDate: Date | null;
+  riskScore: number;
+  riskLevel: string;
+  riskFactorsJson: string;
+  createdAt: Date;
+  updatedAt: Date;
+}): VendorDTO {
+  return {
+    id: vendor.id,
+    organizationId: vendor.organizationId,
+    vendorName: vendor.vendorName,
+    category: vendor.category,
+    services: vendor.services,
+    personalDataAccessed: parseJsonArray<string>(vendor.personalDataAccessed),
+    dataSharingPurpose: vendor.dataSharingPurpose,
+    processingLocation: vendor.processingLocation,
+    contractStatus: vendor.contractStatus,
+    securityAssessmentStatus: vendor.securityAssessmentStatus,
+    encryptionEnabled: vendor.encryptionEnabled,
+    accessControlEnabled: vendor.accessControlEnabled,
+    lastAssessmentDate: vendor.lastAssessmentDate ? vendor.lastAssessmentDate.toISOString() : null,
+    riskScore: vendor.riskScore,
+    riskLevel: vendor.riskLevel as RiskLevel,
+    riskFactors: parseJsonArray<RiskFactor>(vendor.riskFactorsJson),
+    createdAt: vendor.createdAt.toISOString(),
+    updatedAt: vendor.updatedAt.toISOString(),
+  };
+}
+
+export async function recomputeOrganizationRiskScores(organizationId: string) {
+  const vendors = await prisma.vendor.findMany({ where: { organizationId } });
+  const vendorRiskMap = new Map<string, number>();
+
+  for (const v of vendors) {
+    const scored = calculateVendorRisk(v);
+    vendorRiskMap.set(v.id, scored.score);
+    await prisma.vendor.update({
+      where: { id: v.id },
+      data: {
+        riskScore: scored.score,
+        riskLevel: scored.level,
+        riskFactorsJson: JSON.stringify(scored.factors),
+      },
+    });
+  }
+
+  const assets = await prisma.dataAsset.findMany({ where: { organizationId } });
+  for (const a of assets) {
+    const scored = calculateAssetRisk(a, vendorRiskMap);
+    await prisma.dataAsset.update({
+      where: { id: a.id },
+      data: {
+        riskScore: scored.score,
+        riskLevel: scored.level,
+        riskFactorsJson: JSON.stringify(scored.factors),
+      },
+    });
+  }
+}
+
+export async function executeAndPersistAssessment(
+  organizationId: string,
+  assessmentName?: string
+) {
+  const org = await prisma.organization.findUnique({ where: { id: organizationId } });
+  if (!org) throw new Error("Organization not found.");
+
+  await recomputeOrganizationRiskScores(organizationId);
+
+  const [assets, vendors, requirements] = await Promise.all([
+    prisma.dataAsset.findMany({ where: { organizationId }, orderBy: { assetName: "asc" } }),
+    prisma.vendor.findMany({ where: { organizationId }, orderBy: { vendorName: "asc" } }),
+    prisma.regulatoryRequirement.findMany({ orderBy: { requirementCode: "asc" } }),
+  ]);
+
+  const result = runComplianceAssessment(org, assets, vendors, requirements);
+
+  const label =
+    assessmentName && assessmentName.trim().length > 0
+      ? assessmentName.trim()
+      : `Readiness Assessment — ${new Date().toLocaleDateString("en-IN", {
+          day: "2-digit",
+          month: "short",
+          year: "numeric",
+        })}`;
+
+  const created = await prisma.assessment.create({
+    data: {
+      organizationId,
+      assessmentName: label,
+      complianceScore: result.complianceScore,
+      frameworkScoresJson: JSON.stringify(result.frameworkScores),
+      totalFindings: result.counts.total,
+      compliantCount: result.counts.compliant,
+      partialCount: result.counts.partial,
+      nonCompliantCount: result.counts.nonCompliant,
+      needsReviewCount: result.counts.needsReview,
+      notApplicableCount: result.counts.notApplicable,
+      status: "Completed",
+    },
+  });
+
+  const findingIdByKey = new Map<string, string>();
+  for (const f of result.findings) {
+    const row = await prisma.assessmentFinding.create({
+      data: {
+        assessmentId: created.id,
+        requirementId: f.requirementId,
+        assetId: f.assetId,
+        vendorId: f.vendorId,
+        dedupeKey: f.dedupeKey,
+        findingTitle: f.findingTitle,
+        description: f.description,
+        evidenceSummary: f.evidenceSummary,
+        status: f.status,
+        severity: f.severity,
+        riskScore: f.riskScore,
+        recommendation: f.recommendation,
+      },
+    });
+    findingIdByKey.set(f.dedupeKey, row.id);
+  }
+
+  // Generate or link remediation actions without overwriting user-managed statuses
+  const generatedRemediations = buildRemediationsFromFindings(result.findings);
+  for (const rem of generatedRemediations) {
+    const findingId = findingIdByKey.get(rem.dedupeKey) ?? null;
+    const existing = await prisma.remediationAction.findUnique({
+      where: { dedupeKey: rem.dedupeKey },
+    });
+    if (existing) {
+      await prisma.remediationAction.update({
+        where: { id: existing.id },
+        data: {
+          findingId,
+          priority: rem.priority,
+          rationale: rem.rationale,
+        },
+      });
+    } else {
+      await prisma.remediationAction.create({
+        data: {
+          findingId,
+          dedupeKey: rem.dedupeKey,
+          actionDescription: rem.actionDescription,
+          rationale: rem.rationale,
+          assignedTo: rem.assignedTo,
+          priority: rem.priority,
+          dueDate: rem.dueDate,
+          status: "Open",
+        },
+      });
+    }
+  }
+
+  return created;
+}
+
+export async function runBaselineDriftScan(organizationId: string) {
+  const assets = await prisma.dataAsset.findMany({ where: { organizationId } });
+  const createdEvents = [];
+
+  for (const asset of assets) {
+    const drifts = detectBaselineDrift(asset);
+    for (const d of drifts) {
+      const duplicate = await prisma.driftEvent.findFirst({
+        where: {
+          assetId: asset.id,
+          parameterName: d.parameterName,
+          currentValue: d.currentValue,
+          status: { in: ["Open", "Acknowledged"] },
+        },
+      });
+      if (!duplicate) {
+        const ev = await prisma.driftEvent.create({
+          data: {
+            assetId: asset.id,
+            parameterName: d.parameterName,
+            previousValue: d.previousValue,
+            currentValue: d.currentValue,
+            severity: d.severity,
+            recommendation: d.recommendation,
+            source: "Baseline Scan",
+            status: "Open",
+          },
+          include: { asset: { select: { assetName: true } } },
+        });
+        createdEvents.push(ev);
+      }
+    }
+  }
+
+  return createdEvents;
+}
+
+export async function getDashboardData(): Promise<DashboardData> {
+  const org = await getActiveOrganization();
+  if (!org) {
+    return {
+      organizationName: "No Organization Configured",
+      totals: {
+        assets: 0,
+        vendors: 0,
+        complianceScore: 0,
+        criticalFindings: 0,
+        highFindings: 0,
+        mediumFindings: 0,
+        lowFindings: 0,
+        openRemediations: 0,
+        inProgressRemediations: 0,
+        openDriftEvents: 0,
+      },
+      latestAssessment: null,
+      frameworkScores: [],
+      riskDistribution: [
+        { name: "Critical", count: 0, color: "#dc2626" },
+        { name: "High", count: 0, color: "#ea580c" },
+        { name: "Medium", count: 0, color: "#d97706" },
+        { name: "Low", count: 0, color: "#16a34a" },
+      ],
+      recentFindings: [],
+      recentRemediations: [],
+      recentDriftEvents: [],
+    };
+  }
+
+  const [
+    assetCount,
+    vendorCount,
+    latestAssessment,
+    openRemediations,
+    inProgressRemediations,
+    openDriftEvents,
+    recentRemediationsRaw,
+    recentDriftRaw,
+  ] = await Promise.all([
+    prisma.dataAsset.count({ where: { organizationId: org.id } }),
+    prisma.vendor.count({ where: { organizationId: org.id } }),
+    prisma.assessment.findFirst({
+      where: { organizationId: org.id },
+      orderBy: { createdAt: "desc" },
+    }),
+    prisma.remediationAction.count({ where: { status: "Open" } }),
+    prisma.remediationAction.count({ where: { status: "In Progress" } }),
+    prisma.driftEvent.count({
+      where: { status: { in: ["Open", "Acknowledged"] }, asset: { organizationId: org.id } },
+    }),
+    prisma.remediationAction.findMany({
+      orderBy: { updatedAt: "desc" },
+      take: 6,
+      include: {
+        finding: {
+          select: {
+            findingTitle: true,
+            status: true,
+            severity: true,
+            requirement: { select: { requirementCode: true, framework: true } },
+            asset: { select: { assetName: true } },
+            vendor: { select: { vendorName: true } },
+          },
+        },
+      },
+    }),
+    prisma.driftEvent.findMany({
+      where: { asset: { organizationId: org.id } },
+      orderBy: { detectedAt: "desc" },
+      take: 6,
+      include: { asset: { select: { assetName: true } } },
+    }),
+  ]);
+
+  let criticalFindings = 0;
+  let highFindings = 0;
+  let mediumFindings = 0;
+  let lowFindings = 0;
+  let recentFindings: AssessmentFindingDTO[] = [];
+  let frameworkScores: FrameworkScore[] = [];
+
+  if (latestAssessment) {
+    frameworkScores = parseJsonArray<FrameworkScore>(latestAssessment.frameworkScoresJson);
+
+    const findings = await prisma.assessmentFinding.findMany({
+      where: { assessmentId: latestAssessment.id },
+      orderBy: [{ riskScore: "desc" }, { createdAt: "desc" }],
+      include: {
+        requirement: {
+          select: {
+            requirementCode: true,
+            framework: true,
+            title: true,
+            legalReference: true,
+          },
+        },
+        asset: { select: { assetName: true } },
+        vendor: { select: { vendorName: true } },
+      },
+    });
+
+    for (const f of findings) {
+      if (f.status === "Compliant" || f.status === "Not Applicable") {
+        if (f.status === "Compliant") lowFindings++;
+        continue;
+      }
+      if (f.severity === "Critical") criticalFindings++;
+      else if (f.severity === "High") highFindings++;
+      else if (f.severity === "Medium") mediumFindings++;
+      else lowFindings++;
+    }
+
+    recentFindings = findings
+      .filter((f) => f.status !== "Compliant" && f.status !== "Not Applicable")
+      .slice(0, 7)
+      .map((f) => ({
+        id: f.id,
+        assessmentId: f.assessmentId,
+        requirementId: f.requirementId,
+        assetId: f.assetId,
+        vendorId: f.vendorId,
+        findingTitle: f.findingTitle,
+        description: f.description,
+        evidenceSummary: f.evidenceSummary,
+        status: f.status as AssessmentFindingDTO["status"],
+        severity: f.severity as RiskLevel,
+        riskScore: f.riskScore,
+        recommendation: f.recommendation,
+        createdAt: f.createdAt.toISOString(),
+        requirement: f.requirement,
+        asset: f.asset,
+        vendor: f.vendor,
+      }));
+  }
+
+  const recentRemediations: RemediationActionDTO[] = recentRemediationsRaw.map((r) => ({
+    id: r.id,
+    findingId: r.findingId,
+    actionDescription: r.actionDescription,
+    rationale: r.rationale,
+    assignedTo: r.assignedTo,
+    priority: r.priority as RiskLevel,
+    dueDate: r.dueDate ? r.dueDate.toISOString() : null,
+    status: r.status as RemediationActionDTO["status"],
+    createdAt: r.createdAt.toISOString(),
+    updatedAt: r.updatedAt.toISOString(),
+    finding: r.finding,
+  }));
+
+  const recentDriftEvents: DriftEventDTO[] = recentDriftRaw.map((d) => ({
+    id: d.id,
+    assetId: d.assetId,
+    assetName: d.asset.assetName,
+    parameterName: d.parameterName,
+    previousValue: d.previousValue,
+    currentValue: d.currentValue,
+    severity: d.severity as RiskLevel,
+    recommendation: d.recommendation,
+    source: d.source,
+    status: d.status as DriftEventDTO["status"],
+    detectedAt: d.detectedAt.toISOString(),
+    resolvedAt: d.resolvedAt ? d.resolvedAt.toISOString() : null,
+  }));
+
+  return {
+    organizationName: org.name,
+    totals: {
+      assets: assetCount,
+      vendors: vendorCount,
+      complianceScore: latestAssessment?.complianceScore ?? 0,
+      criticalFindings,
+      highFindings,
+      mediumFindings,
+      lowFindings,
+      openRemediations,
+      inProgressRemediations,
+      openDriftEvents,
+    },
+    latestAssessment: latestAssessment
+      ? {
+          id: latestAssessment.id,
+          assessmentName: latestAssessment.assessmentName,
+          complianceScore: latestAssessment.complianceScore,
+          createdAt: latestAssessment.createdAt.toISOString(),
+          compliantCount: latestAssessment.compliantCount,
+          partialCount: latestAssessment.partialCount,
+          nonCompliantCount: latestAssessment.nonCompliantCount,
+          needsReviewCount: latestAssessment.needsReviewCount,
+        }
+      : null,
+    frameworkScores,
+    riskDistribution: [
+      { name: "Critical", count: criticalFindings, color: "#dc2626" },
+      { name: "High", count: highFindings, color: "#ea580c" },
+      { name: "Medium", count: mediumFindings, color: "#d97706" },
+      { name: "Low", count: lowFindings, color: "#16a34a" },
+    ],
+    recentFindings,
+    recentRemediations,
+    recentDriftEvents,
+  };
+}

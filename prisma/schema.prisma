@@ -1,0 +1,259 @@
+// =============================================================================
+// TrustGrid — Prisma Database Schema
+// Default local provider: SQLite (`file:./dev.db`) for zero-blocker setup.
+// To migrate to Supabase PostgreSQL Free Tier:
+//   1. Change provider below from "sqlite" to "postgresql"
+//   2. Uncomment `directUrl = env("DIRECT_URL")`
+//   3. Set DATABASE_URL & DIRECT_URL in `.env`
+//   4. Run `npx prisma db push` and `npm run db:seed`
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+  // directUrl = env("DIRECT_URL")
+}
+
+model Organization {
+  id                       String       @id @default(cuid())
+  name                     String
+  industry                 String
+  country                  String       @default("India")
+  dpoName                  String       @default("")
+  dpoEmail                 String       @default("")
+  grievanceOfficerContact  String       @default("")
+  certInPocEmail           String       @default("")
+  ntpSyncConfigured        Boolean      @default(true)
+  incidentResponsePlan     Boolean      @default(true)
+  privacyNoticePublished   Boolean      @default(true)
+  breachNotificationSop    Boolean      @default(false)
+  grievancePortalActive    Boolean      @default(true)
+  ollamaBaseUrl            String       @default("http://127.0.0.1:11434")
+  ollamaModel              String       @default("llama3.2")
+  createdAt                DateTime     @default(now())
+  updatedAt                DateTime     @updatedAt
+
+  users                    User[]
+  dataAssets               DataAsset[]
+  vendors                  Vendor[]
+  assessments              Assessment[]
+
+  @@map("organizations")
+}
+
+model User {
+  id             String       @id @default(cuid())
+  organizationId String
+  name           String
+  email          String       @unique
+  role           String       @default("Compliance Analyst")
+  createdAt      DateTime     @default(now())
+
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@map("users")
+}
+
+model DataAsset {
+  id                    String       @id @default(cuid())
+  organizationId        String
+  assetName             String
+  description           String
+  department            String
+  dataCategory          String       // e.g., Personal, Sensitive Financial, HR, Support, Marketing
+  dataFields            String       // JSON array of strings e.g. '["Name","Email","Phone"]'
+  processingPurpose     String
+  collectionMethod      String       @default("Web Form")
+  storageLocation       String       // e.g., "AWS ap-south-1 (Mumbai)"
+  retentionPeriod       String       // e.g., "3 years after separation"
+  retentionMonths       Int          @default(36)
+  logRetentionDays      Int          @default(180)
+  estimatedRecords      Int          @default(1000)
+  dataOwner             String
+  thirdPartySharing     Boolean      @default(false)
+  linkedVendorIds       String       @default("[]") // JSON array of vendor IDs
+  encryptionEnabled     Boolean      @default(true)
+  accessControlEnabled  Boolean      @default(true)
+  loggingEnabled        Boolean      @default(true)
+  consentStatus         String       @default("Required - Active") // Required - Active | Required - Pending | Not Required (Legitimate Use) | Withdrawn
+  evidenceAvailable     Boolean      @default(true)
+
+  // Baseline expected configuration for change-based / simulated drift detection
+  expectedEncryption    Boolean      @default(true)
+  expectedAccessControl Boolean      @default(true)
+  expectedLogging       Boolean      @default(true)
+  expectedLogRetention  Int          @default(180)
+
+  // Recomputed deterministically on every create/update/assessment
+  riskScore             Int          @default(0)
+  riskLevel             String       @default("Low") // Low | Medium | High | Critical
+  riskFactorsJson       String       @default("[]")
+
+  createdAt             DateTime     @default(now())
+  updatedAt             DateTime     @updatedAt
+
+  organization          Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  findings              AssessmentFinding[]
+  driftEvents           DriftEvent[]
+
+  @@index([organizationId])
+  @@index([dataCategory])
+  @@index([riskLevel])
+  @@map("data_assets")
+}
+
+model Vendor {
+  id                       String       @id @default(cuid())
+  organizationId           String
+  vendorName               String
+  category                 String       // e.g., Cloud Infrastructure, Payroll Processing, Customer Support SaaS
+  services                 String
+  personalDataAccessed     String       // JSON array of strings
+  dataSharingPurpose       String       @default("")
+  processingLocation       String       @default("India")
+  contractStatus           String       @default("Active - DPA Signed") // Active - DPA Signed | Active - No DPA | Renewal Due | Expired | Missing
+  securityAssessmentStatus String       @default("Approved") // Approved | In Review | Pending | Failed
+  encryptionEnabled        Boolean      @default(true)
+  accessControlEnabled     Boolean      @default(true)
+  lastAssessmentDate       DateTime?
+
+  // Recomputed deterministically on every create/update
+  riskScore                Int          @default(0)
+  riskLevel                String       @default("Low") // Low | Medium | High | Critical
+  riskFactorsJson          String       @default("[]")
+
+  createdAt                DateTime     @default(now())
+  updatedAt                DateTime     @updatedAt
+
+  organization             Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  findings                 AssessmentFinding[]
+
+  @@index([organizationId])
+  @@index([riskLevel])
+  @@map("vendors")
+}
+
+model RegulatoryRequirement {
+  id                        String              @id @default(cuid())
+  framework                 String              // DPDP Act, 2023 | DPDP Rules, 2025 | CERT-In Directions, 2022
+  requirementCode           String              @unique
+  title                     String
+  description               String
+  legalReference            String
+  complianceCategory        String
+  expectedControl           String
+  evidenceRequired          String
+  riskLevel                 String              // Low | Medium | High | Critical
+  officialSourceUrl         String
+  effectiveDate             String
+  applicability             String              @default("Applicable")
+  mappingVerificationStatus String              @default("Verified Reference — Demonstration Rule Mapping Requiring Legal Review")
+  ruleKey                   String              @unique
+
+  findings                  AssessmentFinding[]
+
+  @@index([framework])
+  @@index([complianceCategory])
+  @@map("regulatory_requirements")
+}
+
+model Assessment {
+  id                  String              @id @default(cuid())
+  organizationId      String
+  assessmentName      String
+  complianceScore     Int                 @default(0)
+  frameworkScoresJson String              @default("[]")
+  totalFindings       Int                 @default(0)
+  compliantCount      Int                 @default(0)
+  partialCount        Int                 @default(0)
+  nonCompliantCount   Int                 @default(0)
+  needsReviewCount    Int                 @default(0)
+  notApplicableCount  Int                 @default(0)
+  status              String              @default("Completed")
+  createdAt           DateTime            @default(now())
+
+  organization        Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  findings            AssessmentFinding[]
+
+  @@index([organizationId])
+  @@index([createdAt])
+  @@map("assessments")
+}
+
+model AssessmentFinding {
+  id              String                @id @default(cuid())
+  assessmentId    String
+  requirementId   String
+  assetId         String?
+  vendorId        String?
+  dedupeKey       String                @default("")
+  findingTitle    String
+  description     String
+  evidenceSummary String                @default("")
+  status          String                // Compliant | Partially Compliant | Non-Compliant | Not Applicable | Needs Review
+  severity        String                // Low | Medium | High | Critical
+  riskScore       Int                   @default(0)
+  recommendation  String
+  createdAt       DateTime              @default(now())
+
+  assessment      Assessment            @relation(fields: [assessmentId], references: [id], onDelete: Cascade)
+  requirement     RegulatoryRequirement @relation(fields: [requirementId], references: [id], onDelete: Cascade)
+  asset           DataAsset?            @relation(fields: [assetId], references: [id], onDelete: SetNull)
+  vendor          Vendor?               @relation(fields: [vendorId], references: [id], onDelete: SetNull)
+  remediations    RemediationAction[]
+
+  @@index([assessmentId])
+  @@index([requirementId])
+  @@index([assetId])
+  @@index([vendorId])
+  @@index([status])
+  @@index([severity])
+  @@map("assessment_findings")
+}
+
+model DriftEvent {
+  id             String     @id @default(cuid())
+  assetId        String
+  parameterName  String
+  previousValue  String
+  currentValue   String
+  severity       String     // Low | Medium | High | Critical
+  recommendation String
+  source         String     @default("Manual Change Detection") // Manual Change Detection | Baseline Scan | Simulated Change
+  status         String     @default("Open") // Open | Acknowledged | Resolved
+  detectedAt     DateTime   @default(now())
+  resolvedAt     DateTime?
+
+  asset          DataAsset  @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  @@index([assetId])
+  @@index([status])
+  @@index([detectedAt])
+  @@map("drift_events")
+}
+
+model RemediationAction {
+  id                String             @id @default(cuid())
+  findingId         String?
+  dedupeKey         String             @unique
+  actionDescription String
+  rationale         String             @default("")
+  assignedTo        String
+  priority          String             // Critical | High | Medium | Low
+  dueDate           DateTime?
+  status            String             @default("Open") // Open | In Progress | Resolved
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  finding           AssessmentFinding? @relation(fields: [findingId], references: [id], onDelete: SetNull)
+
+  @@index([findingId])
+  @@index([status])
+  @@index([priority])
+  @@map("remediation_actions")
+}
