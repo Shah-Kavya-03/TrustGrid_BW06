@@ -13,6 +13,7 @@ import {
   FileText,
   LayoutDashboard,
   Menu,
+  Network,
   Settings,
   ShieldCheck,
   Wrench,
@@ -23,6 +24,7 @@ import { cn } from "@/lib/utils";
 const NAV_ITEMS = [
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
   { href: "/inventory", label: "Data Inventory", icon: Database },
+  { href: "/data-flow", label: "Data Flow Map", icon: Network },
   { href: "/vendors", label: "Vendors", icon: Building2 },
   { href: "/regulations", label: "Regulations", icon: BookOpen },
   { href: "/assessments", label: "Assessments", icon: ClipboardCheck },

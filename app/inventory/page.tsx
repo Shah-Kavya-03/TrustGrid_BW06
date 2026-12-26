@@ -23,7 +23,7 @@ import {
 import { ConfirmDialog, Modal } from "@/components/ui/dialog";
 import { CONSENT_STATUSES, DATA_CATEGORIES } from "@/lib/validation/schemas";
 import { parseCommaList } from "@/lib/utils";
-import type { DataAssetDTO } from "@/types";
+import type { DataAssetDTO, VendorDTO } from "@/types";
 
 const assetFormSchema = z.object({
   assetName: z.string().trim().min(2, "Asset name is required."),
@@ -73,6 +73,8 @@ const DEFAULT_VALUES: AssetFormValues = {
 
 export default function InventoryPage() {
   const [assets, setAssets] = useState<DataAssetDTO[]>([]);
+  const [vendors, setVendors] = useState<VendorDTO[]>([]);
+  const [selectedVendorIds, setSelectedVendorIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("All");
@@ -124,14 +126,23 @@ export default function InventoryPage() {
     return () => clearTimeout(t);
   }, [loadAssets]);
 
+  useEffect(() => {
+    fetch("/api/vendors", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : { vendors: [] }))
+      .then((json) => setVendors(json.vendors || []))
+      .catch(() => {});
+  }, []);
+
   function openAdd() {
     setEditing(null);
+    setSelectedVendorIds([]);
     reset(DEFAULT_VALUES);
     setFormOpen(true);
   }
 
   function openEdit(asset: DataAssetDTO) {
     setEditing(asset);
+    setSelectedVendorIds(asset.linkedVendorIds || []);
     reset({
       assetName: asset.assetName,
       description: asset.description,
@@ -173,7 +184,8 @@ export default function InventoryPage() {
       logRetentionDays: values.logRetentionDays,
       estimatedRecords: values.estimatedRecords,
       dataOwner: values.dataOwner,
-      thirdPartySharing: values.thirdPartySharing,
+      thirdPartySharing: values.thirdPartySharing || selectedVendorIds.length > 0,
+      linkedVendorIds: selectedVendorIds,
       encryptionEnabled: values.encryptionEnabled,
       accessControlEnabled: values.accessControlEnabled,
       loggingEnabled: values.loggingEnabled,
@@ -515,6 +527,39 @@ export default function InventoryPage() {
               </label>
             </div>
           </div>
+
+          {vendors.length > 0 ? (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+              <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                Linked Third-Party Vendors (Updates Data Flow Map &amp; Risk Score)
+              </p>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {vendors.map((v) => {
+                  const checked = selectedVendorIds.includes(v.id);
+                  return (
+                    <label
+                      key={v.id}
+                      className="flex items-center gap-2 rounded-md border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-800"
+                    >
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4 rounded"
+                        checked={checked}
+                        onChange={(e) => {
+                          setSelectedVendorIds((prev) =>
+                            e.target.checked
+                              ? [...prev, v.id]
+                              : prev.filter((id) => id !== v.id)
+                          );
+                        }}
+                      />
+                      <span className="truncate font-medium">{v.vendorName}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
 
           <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
             <Button variant="outline" onClick={() => setFormOpen(false)} disabled={saving}>

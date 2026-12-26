@@ -1,6 +1,8 @@
 # TrustGrid — DPDP & CERT-In Compliance and Risk Readiness Platform
 
-**TrustGrid** is a full-stack, rule-based compliance and risk-readiness platform built with **Next.js (App Router)**, **TypeScript**, **Tailwind CSS**, **Prisma ORM**, and **Recharts** for assessing organizational readiness against:
+**TrustGrid** is a full-stack, rule-based compliance and risk-readiness platform built with **Next.js (App Router)**, **TypeScript**, **Tailwind CSS**, **Prisma ORM**, **Supabase PostgreSQL**, and **Recharts** for assessing organizational readiness against:
+
+- **Live Deployment:** [https://trustgrid-sable.vercel.app](https://trustgrid-sable.vercel.app)
 
 1. **Digital Personal Data Protection (DPDP) Act, 2023**
 2. **Digital Personal Data Protection Rules, 2025** (*Notification No. G.S.R. 846(E)*, 13 Nov 2025 — phased commencement)
@@ -16,6 +18,7 @@
 |---|---|---|
 | **Dashboard** | `/dashboard` | Live DB metrics, Recharts framework & risk charts, recent findings, remediation activity, drift changes, quick actions |
 | **Personal Data Inventory** | `/inventory` | Full CRUD, search/filter, safeguard flags, explainable risk score modal, delete confirmation |
+| **Data Flow Map** | `/data-flow` | Interactive topology linking Personal Data Assets → Third-Party Vendors → Storage Regions with cross-border & control-gap highlights |
 | **Vendor Management** | `/vendors` | Full CRUD, DPA/contract tracking, assessment status, cross-border flag, weighted vendor risk score |
 | **Regulatory Knowledge Base** | `/regulations` | Traceable DPDP Act 2023, DPDP Rules 2025 & CERT-In Directions 2022 entries with official source links |
 | **Compliance Assessment Engine** | `/assessments` | Deterministic, reproducible rule evaluation generating snapshots, findings, and auto-remediations |
