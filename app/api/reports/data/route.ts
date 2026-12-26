@@ -15,46 +15,44 @@ export async function GET() {
       return NextResponse.json({ error: "Organization not found." }, { status: 404 });
     }
 
-    const [assetsRaw, vendorsRaw, latestAssessment, driftEventsRaw, remediationsRaw] =
-      await Promise.all([
-        prisma.dataAsset.findMany({
-          where: { organizationId: org.id },
-          orderBy: { riskScore: "desc" },
-        }),
-        prisma.vendor.findMany({
-          where: { organizationId: org.id },
-          orderBy: { riskScore: "desc" },
-        }),
-        prisma.assessment.findFirst({
-          where: { organizationId: org.id },
-          orderBy: { createdAt: "desc" },
+    // Run sequentially to avoid saturating Supabase Free Tier connection pool limits
+    const assetsRaw = await prisma.dataAsset.findMany({
+      where: { organizationId: org.id },
+      orderBy: { riskScore: "desc" },
+    });
+    const vendorsRaw = await prisma.vendor.findMany({
+      where: { organizationId: org.id },
+      orderBy: { riskScore: "desc" },
+    });
+    const latestAssessment = await prisma.assessment.findFirst({
+      where: { organizationId: org.id },
+      orderBy: { createdAt: "desc" },
+      include: {
+        findings: {
+          orderBy: [{ riskScore: "desc" }, { findingTitle: "asc" }],
           include: {
-            findings: {
-              orderBy: [{ riskScore: "desc" }, { findingTitle: "asc" }],
-              include: {
-                requirement: {
-                  select: {
-                    requirementCode: true,
-                    framework: true,
-                    title: true,
-                    legalReference: true,
-                  },
-                },
-                asset: { select: { assetName: true } },
-                vendor: { select: { vendorName: true } },
+            requirement: {
+              select: {
+                requirementCode: true,
+                framework: true,
+                title: true,
+                legalReference: true,
               },
             },
+            asset: { select: { assetName: true } },
+            vendor: { select: { vendorName: true } },
           },
-        }),
-        prisma.driftEvent.findMany({
-          where: { asset: { organizationId: org.id } },
-          orderBy: { detectedAt: "desc" },
-          include: { asset: { select: { assetName: true } } },
-        }),
-        prisma.remediationAction.findMany({
-          orderBy: { updatedAt: "desc" },
-        }),
-      ]);
+        },
+      },
+    });
+    const driftEventsRaw = await prisma.driftEvent.findMany({
+      where: { asset: { organizationId: org.id } },
+      orderBy: { detectedAt: "desc" },
+      include: { asset: { select: { assetName: true } } },
+    });
+    const remediationsRaw = await prisma.remediationAction.findMany({
+      orderBy: { updatedAt: "desc" },
+    });
 
     const frameworkScores = latestAssessment
       ? parseJsonArray<FrameworkScore>(latestAssessment.frameworkScoresJson)

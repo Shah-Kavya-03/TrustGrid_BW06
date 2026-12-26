@@ -324,50 +324,42 @@ export async function getDashboardData(): Promise<DashboardData> {
     };
   }
 
-  const [
-    assetCount,
-    vendorCount,
-    latestAssessment,
-    openRemediations,
-    inProgressRemediations,
-    openDriftEvents,
-    recentRemediationsRaw,
-    recentDriftRaw,
-  ] = await Promise.all([
-    prisma.dataAsset.count({ where: { organizationId: org.id } }),
-    prisma.vendor.count({ where: { organizationId: org.id } }),
-    prisma.assessment.findFirst({
-      where: { organizationId: org.id },
-      orderBy: { createdAt: "desc" },
-    }),
-    prisma.remediationAction.count({ where: { status: "Open" } }),
-    prisma.remediationAction.count({ where: { status: "In Progress" } }),
-    prisma.driftEvent.count({
-      where: { status: { in: ["Open", "Acknowledged"] }, asset: { organizationId: org.id } },
-    }),
-    prisma.remediationAction.findMany({
-      orderBy: { updatedAt: "desc" },
-      take: 6,
-      include: {
-        finding: {
-          select: {
-            findingTitle: true,
-            status: true,
-            severity: true,
-            requirement: { select: { requirementCode: true, framework: true } },
-            asset: { select: { assetName: true } },
-            vendor: { select: { vendorName: true } },
-          },
+  // Run sequentially to avoid saturating Supabase Free Tier connection pool limits
+  const assetCount = await prisma.dataAsset.count({ where: { organizationId: org.id } });
+  const vendorCount = await prisma.vendor.count({ where: { organizationId: org.id } });
+  const latestAssessment = await prisma.assessment.findFirst({
+    where: { organizationId: org.id },
+    orderBy: { createdAt: "desc" },
+  });
+  const openRemediations = await prisma.remediationAction.count({ where: { status: "Open" } });
+  const inProgressRemediations = await prisma.remediationAction.count({
+    where: { status: "In Progress" },
+  });
+  const openDriftEvents = await prisma.driftEvent.count({
+    where: { status: { in: ["Open", "Acknowledged"] }, asset: { organizationId: org.id } },
+  });
+  const recentRemediationsRaw = await prisma.remediationAction.findMany({
+    orderBy: { updatedAt: "desc" },
+    take: 6,
+    include: {
+      finding: {
+        select: {
+          findingTitle: true,
+          status: true,
+          severity: true,
+          requirement: { select: { requirementCode: true, framework: true } },
+          asset: { select: { assetName: true } },
+          vendor: { select: { vendorName: true } },
         },
       },
-    }),
-    prisma.driftEvent.findMany({
-      where: { asset: { organizationId: org.id } },
-      orderBy: { detectedAt: "desc" },
-      take: 6,
-      include: { asset: { select: { assetName: true } } },
-    }),
-  ]);
+    },
+  });
+  const recentDriftRaw = await prisma.driftEvent.findMany({
+    where: { asset: { organizationId: org.id } },
+    orderBy: { detectedAt: "desc" },
+    take: 6,
+    include: { asset: { select: { assetName: true } } },
+  });
 
   let criticalFindings = 0;
   let highFindings = 0;

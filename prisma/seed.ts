@@ -57,35 +57,23 @@ async function main() {
       role: "Compliance Analyst",
     },
   ];
-  for (const u of users) {
-    await prisma.user.upsert({
-      where: { email: u.email },
-      update: {},
-      create: u,
-    });
+  const existingUsers = await prisma.user.findMany({ select: { email: true } });
+  const existingUserEmails = new Set(existingUsers.map((u) => u.email));
+  const missingUsers = users.filter((u) => !existingUserEmails.has(u.email));
+  if (missingUsers.length > 0) {
+    await prisma.user.createMany({ data: missingUsers });
   }
 
   // 3. Regulatory Requirements (DPDP Act 2023, DPDP Rules 2025, CERT-In Directions 2022)
-  for (const req of REGULATORY_REQUIREMENTS_SEED) {
-    await prisma.regulatoryRequirement.upsert({
-      where: { requirementCode: req.requirementCode },
-      update: {
-        framework: req.framework,
-        title: req.title,
-        description: req.description,
-        legalReference: req.legalReference,
-        complianceCategory: req.complianceCategory,
-        expectedControl: req.expectedControl,
-        evidenceRequired: req.evidenceRequired,
-        riskLevel: req.riskLevel,
-        officialSourceUrl: req.officialSourceUrl,
-        effectiveDate: req.effectiveDate,
-        applicability: req.applicability,
-        mappingVerificationStatus: req.mappingVerificationStatus,
-        ruleKey: req.ruleKey,
-      },
-      create: req,
-    });
+  const existingReqs = await prisma.regulatoryRequirement.findMany({
+    select: { requirementCode: true },
+  });
+  const existingReqCodes = new Set(existingReqs.map((r) => r.requirementCode));
+  const missingReqs = REGULATORY_REQUIREMENTS_SEED.filter(
+    (req) => !existingReqCodes.has(req.requirementCode)
+  );
+  if (missingReqs.length > 0) {
+    await prisma.regulatoryRequirement.createMany({ data: missingReqs });
   }
 
   // 4. Vendors (Synthetic)
@@ -138,19 +126,21 @@ async function main() {
   ];
 
   const vendorRiskMap = new Map<string, number>();
-  for (const v of vendorSeedData) {
+  const vendorRowsToInsert = vendorSeedData.map((v) => {
     const scored = calculateVendorRisk(v);
     vendorRiskMap.set(v.id, scored.score);
-    await prisma.vendor.upsert({
-      where: { id: v.id },
-      update: {},
-      create: {
-        ...v,
-        riskScore: scored.score,
-        riskLevel: scored.level,
-        riskFactorsJson: JSON.stringify(scored.factors),
-      },
-    });
+    return {
+      ...v,
+      riskScore: scored.score,
+      riskLevel: scored.level,
+      riskFactorsJson: JSON.stringify(scored.factors),
+    };
+  });
+  const existingVendors = await prisma.vendor.findMany({ select: { id: true } });
+  const existingVendorIds = new Set(existingVendors.map((v) => v.id));
+  const missingVendors = vendorRowsToInsert.filter((v) => !existingVendorIds.has(v.id));
+  if (missingVendors.length > 0) {
+    await prisma.vendor.createMany({ data: missingVendors });
   }
 
   // 5. Personal Data Assets (Matches prompt examples + 2 additional realistic synthetic systems)
@@ -297,51 +287,57 @@ async function main() {
     },
   ];
 
-  for (const a of assetSeedData) {
+  const assetRowsToInsert = assetSeedData.map((a) => {
     const scored = calculateAssetRisk(a, vendorRiskMap);
-    await prisma.dataAsset.upsert({
-      where: { id: a.id },
-      update: {},
-      create: {
-        ...a,
-        riskScore: scored.score,
-        riskLevel: scored.level,
-        riskFactorsJson: JSON.stringify(scored.factors),
-      },
-    });
+    return {
+      ...a,
+      riskScore: scored.score,
+      riskLevel: scored.level,
+      riskFactorsJson: JSON.stringify(scored.factors),
+    };
+  });
+  const existingAssets = await prisma.dataAsset.findMany({ select: { id: true } });
+  const existingAssetIds = new Set(existingAssets.map((a) => a.id));
+  const missingAssets = assetRowsToInsert.filter((a) => !existingAssetIds.has(a.id));
+  if (missingAssets.length > 0) {
+    await prisma.dataAsset.createMany({ data: missingAssets });
   }
 
   // 6. Seed baseline drift events if none exist yet
   const existingDriftCount = await prisma.driftEvent.count();
   if (existingDriftCount === 0) {
     const seededAssets = await prisma.dataAsset.findMany({ where: { organizationId: org.id } });
-    for (const asset of seededAssets) {
-      const drifts = detectBaselineDrift(asset);
-      for (const d of drifts) {
-        await prisma.driftEvent.create({
-          data: {
-            assetId: asset.id,
-            parameterName: d.parameterName,
-            previousValue: d.previousValue,
-            currentValue: d.currentValue,
-            severity: d.severity,
-            recommendation: d.recommendation,
-            source: "Baseline Scan",
-            status: "Open",
-          },
-        });
-      }
+    const driftBatch = seededAssets.flatMap((asset) =>
+      detectBaselineDrift(asset).map((d) => ({
+        assetId: asset.id,
+        parameterName: d.parameterName,
+        previousValue: d.previousValue,
+        currentValue: d.currentValue,
+        severity: d.severity,
+        recommendation: d.recommendation,
+        source: "Baseline Scan",
+        status: "Open",
+      }))
+    );
+    if (driftBatch.length > 0) {
+      await prisma.driftEvent.createMany({ data: driftBatch });
     }
   }
 
   // 7. Run initial deterministic compliance assessment if none exist yet
   const existingAssessments = await prisma.assessment.count({ where: { organizationId: org.id } });
   if (existingAssessments === 0) {
-    const [assets, vendors, requirements] = await Promise.all([
-      prisma.dataAsset.findMany({ where: { organizationId: org.id }, orderBy: { assetName: "asc" } }),
-      prisma.vendor.findMany({ where: { organizationId: org.id }, orderBy: { vendorName: "asc" } }),
-      prisma.regulatoryRequirement.findMany({ orderBy: { requirementCode: "asc" } }),
-    ]);
+    const assets = await prisma.dataAsset.findMany({
+      where: { organizationId: org.id },
+      orderBy: { assetName: "asc" },
+    });
+    const vendors = await prisma.vendor.findMany({
+      where: { organizationId: org.id },
+      orderBy: { vendorName: "asc" },
+    });
+    const requirements = await prisma.regulatoryRequirement.findMany({
+      orderBy: { requirementCode: "asc" },
+    });
 
     const result = runComplianceAssessment(org, assets, vendors, requirements);
 
@@ -361,44 +357,49 @@ async function main() {
       },
     });
 
-    const findingIdMap = new Map<string, string>();
-    for (const f of result.findings) {
-      const row = await prisma.assessmentFinding.create({
-        data: {
-          assessmentId: assessment.id,
-          requirementId: f.requirementId,
-          assetId: f.assetId,
-          vendorId: f.vendorId,
-          dedupeKey: f.dedupeKey,
-          findingTitle: f.findingTitle,
-          description: f.description,
-          evidenceSummary: f.evidenceSummary,
-          status: f.status,
-          severity: f.severity,
-          riskScore: f.riskScore,
-          recommendation: f.recommendation,
-        },
-      });
-      findingIdMap.set(f.dedupeKey, row.id);
-    }
+    await prisma.assessmentFinding.createMany({
+      data: result.findings.map((f) => ({
+        assessmentId: assessment.id,
+        requirementId: f.requirementId,
+        assetId: f.assetId,
+        vendorId: f.vendorId,
+        dedupeKey: f.dedupeKey,
+        findingTitle: f.findingTitle,
+        description: f.description,
+        evidenceSummary: f.evidenceSummary,
+        status: f.status,
+        severity: f.severity,
+        riskScore: f.riskScore,
+        recommendation: f.recommendation,
+      })),
+    });
+
+    const persistedFindings = await prisma.assessmentFinding.findMany({
+      where: { assessmentId: assessment.id },
+      select: { id: true, dedupeKey: true },
+    });
+    const findingIdMap = new Map(persistedFindings.map((f) => [f.dedupeKey, f.id]));
 
     const remediations = buildRemediationsFromFindings(result.findings);
-    for (const [idx, rem] of remediations.entries()) {
-      await prisma.remediationAction.upsert({
-        where: { dedupeKey: rem.dedupeKey },
-        update: {},
-        create: {
-          findingId: findingIdMap.get(rem.dedupeKey) ?? null,
-          dedupeKey: rem.dedupeKey,
-          actionDescription: rem.actionDescription,
-          rationale: rem.rationale,
-          assignedTo: rem.assignedTo,
-          priority: rem.priority,
-          dueDate: rem.dueDate,
-          // Mark a couple realistic sample items In Progress so dashboard activity looks authentic
-          status: idx === 1 || idx === 3 ? "In Progress" : "Open",
-        },
-      });
+    const existingRems = await prisma.remediationAction.findMany({
+      select: { dedupeKey: true },
+    });
+    const existingRemKeys = new Set(existingRems.map((r) => r.dedupeKey));
+    const missingRems = remediations
+      .map((rem, idx) => ({
+        findingId: findingIdMap.get(rem.dedupeKey) ?? null,
+        dedupeKey: rem.dedupeKey,
+        actionDescription: rem.actionDescription,
+        rationale: rem.rationale,
+        assignedTo: rem.assignedTo,
+        priority: rem.priority,
+        dueDate: rem.dueDate,
+        // Mark a couple realistic sample items In Progress so dashboard activity looks authentic
+        status: idx === 1 || idx === 3 ? "In Progress" : "Open",
+      }))
+      .filter((r) => !existingRemKeys.has(r.dedupeKey));
+    if (missingRems.length > 0) {
+      await prisma.remediationAction.createMany({ data: missingRems });
     }
 
     console.log(
