@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/database/prisma";
 import { getActiveOrganization } from "@/lib/organization";
 import { parseJsonArray } from "@/lib/utils";
@@ -128,34 +129,84 @@ export function toVendorDTO(vendor: {
 }
 
 export async function recomputeOrganizationRiskScores(organizationId: string) {
-  const vendors = await prisma.vendor.findMany({ where: { organizationId } });
+  const vendors = await prisma.vendor.findMany({
+    where: { organizationId },
+    orderBy: { vendorName: "asc" },
+  });
   const vendorRiskMap = new Map<string, number>();
+  const vendorUpdates: Prisma.PrismaPromise<unknown>[] = [];
+  const nextVendors = [];
 
   for (const v of vendors) {
     const scored = calculateVendorRisk(v);
+    const factorsJson = JSON.stringify(scored.factors);
     vendorRiskMap.set(v.id, scored.score);
-    await prisma.vendor.update({
-      where: { id: v.id },
-      data: {
-        riskScore: scored.score,
-        riskLevel: scored.level,
-        riskFactorsJson: JSON.stringify(scored.factors),
-      },
+    nextVendors.push({
+      ...v,
+      riskScore: scored.score,
+      riskLevel: scored.level,
+      riskFactorsJson: factorsJson,
     });
+    // Skip redundant DB writes when risk score and factors are unchanged
+    if (
+      v.riskScore !== scored.score ||
+      v.riskLevel !== scored.level ||
+      v.riskFactorsJson !== factorsJson
+    ) {
+      vendorUpdates.push(
+        prisma.vendor.update({
+          where: { id: v.id },
+          data: {
+            riskScore: scored.score,
+            riskLevel: scored.level,
+            riskFactorsJson: factorsJson,
+          },
+        })
+      );
+    }
+  }
+  if (vendorUpdates.length > 0) {
+    await prisma.$transaction(vendorUpdates);
   }
 
-  const assets = await prisma.dataAsset.findMany({ where: { organizationId } });
+  const assets = await prisma.dataAsset.findMany({
+    where: { organizationId },
+    orderBy: { assetName: "asc" },
+  });
+  const assetUpdates: Prisma.PrismaPromise<unknown>[] = [];
+  const nextAssets = [];
+
   for (const a of assets) {
     const scored = calculateAssetRisk(a, vendorRiskMap);
-    await prisma.dataAsset.update({
-      where: { id: a.id },
-      data: {
-        riskScore: scored.score,
-        riskLevel: scored.level,
-        riskFactorsJson: JSON.stringify(scored.factors),
-      },
+    const factorsJson = JSON.stringify(scored.factors);
+    nextAssets.push({
+      ...a,
+      riskScore: scored.score,
+      riskLevel: scored.level,
+      riskFactorsJson: factorsJson,
     });
+    if (
+      a.riskScore !== scored.score ||
+      a.riskLevel !== scored.level ||
+      a.riskFactorsJson !== factorsJson
+    ) {
+      assetUpdates.push(
+        prisma.dataAsset.update({
+          where: { id: a.id },
+          data: {
+            riskScore: scored.score,
+            riskLevel: scored.level,
+            riskFactorsJson: factorsJson,
+          },
+        })
+      );
+    }
   }
+  if (assetUpdates.length > 0) {
+    await prisma.$transaction(assetUpdates);
+  }
+
+  return { vendors: nextVendors, assets: nextAssets };
 }
 
 export async function executeAndPersistAssessment(
@@ -165,13 +216,11 @@ export async function executeAndPersistAssessment(
   const org = await prisma.organization.findUnique({ where: { id: organizationId } });
   if (!org) throw new Error("Organization not found.");
 
-  await recomputeOrganizationRiskScores(organizationId);
-
-  const [assets, vendors, requirements] = await Promise.all([
-    prisma.dataAsset.findMany({ where: { organizationId }, orderBy: { assetName: "asc" } }),
-    prisma.vendor.findMany({ where: { organizationId }, orderBy: { vendorName: "asc" } }),
-    prisma.regulatoryRequirement.findMany({ orderBy: { requirementCode: "asc" } }),
-  ]);
+  // Reuse already-fetched and recomputed assets/vendors instead of querying them twice
+  const { assets, vendors } = await recomputeOrganizationRiskScores(organizationId);
+  const requirements = await prisma.regulatoryRequirement.findMany({
+    orderBy: { requirementCode: "asc" },
+  });
 
   const result = runComplianceAssessment(org, assets, vendors, requirements);
 
@@ -200,10 +249,10 @@ export async function executeAndPersistAssessment(
     },
   });
 
-  const findingIdByKey = new Map<string, string>();
-  for (const f of result.findings) {
-    const row = await prisma.assessmentFinding.create({
-      data: {
+  // Batch insert all findings in a single DB round-trip (avoids ~50 sequential creates)
+  if (result.findings.length > 0) {
+    await prisma.assessmentFinding.createMany({
+      data: result.findings.map((f) => ({
         assessmentId: created.id,
         requirementId: f.requirementId,
         assetId: f.assetId,
@@ -216,41 +265,65 @@ export async function executeAndPersistAssessment(
         severity: f.severity,
         riskScore: f.riskScore,
         recommendation: f.recommendation,
-      },
+      })),
     });
-    findingIdByKey.set(f.dedupeKey, row.id);
   }
 
-  // Generate or link remediation actions without overwriting user-managed statuses
+  const persistedFindings = await prisma.assessmentFinding.findMany({
+    where: { assessmentId: created.id },
+    select: { id: true, dedupeKey: true },
+  });
+  const findingIdByKey = new Map(persistedFindings.map((f) => [f.dedupeKey, f.id]));
+
+  // Generate or link remediation actions in batch while preserving user-managed statuses
   const generatedRemediations = buildRemediationsFromFindings(result.findings);
+  const existingRemediations = await prisma.remediationAction.findMany({
+    select: { id: true, dedupeKey: true, findingId: true, priority: true, rationale: true },
+  });
+  const existingByKey = new Map(existingRemediations.map((r) => [r.dedupeKey, r]));
+
+  const toCreate: Prisma.RemediationActionCreateManyInput[] = [];
+  const toUpdate: Prisma.PrismaPromise<unknown>[] = [];
+
   for (const rem of generatedRemediations) {
     const findingId = findingIdByKey.get(rem.dedupeKey) ?? null;
-    const existing = await prisma.remediationAction.findUnique({
-      where: { dedupeKey: rem.dedupeKey },
-    });
+    const existing = existingByKey.get(rem.dedupeKey);
     if (existing) {
-      await prisma.remediationAction.update({
-        where: { id: existing.id },
-        data: {
-          findingId,
-          priority: rem.priority,
-          rationale: rem.rationale,
-        },
-      });
+      if (
+        existing.findingId !== findingId ||
+        existing.priority !== rem.priority ||
+        existing.rationale !== rem.rationale
+      ) {
+        toUpdate.push(
+          prisma.remediationAction.update({
+            where: { id: existing.id },
+            data: {
+              findingId,
+              priority: rem.priority,
+              rationale: rem.rationale,
+            },
+          })
+        );
+      }
     } else {
-      await prisma.remediationAction.create({
-        data: {
-          findingId,
-          dedupeKey: rem.dedupeKey,
-          actionDescription: rem.actionDescription,
-          rationale: rem.rationale,
-          assignedTo: rem.assignedTo,
-          priority: rem.priority,
-          dueDate: rem.dueDate,
-          status: "Open",
-        },
+      toCreate.push({
+        findingId,
+        dedupeKey: rem.dedupeKey,
+        actionDescription: rem.actionDescription,
+        rationale: rem.rationale,
+        assignedTo: rem.assignedTo,
+        priority: rem.priority,
+        dueDate: rem.dueDate,
+        status: "Open",
       });
     }
+  }
+
+  if (toCreate.length > 0) {
+    await prisma.remediationAction.createMany({ data: toCreate });
+  }
+  if (toUpdate.length > 0) {
+    await prisma.$transaction(toUpdate);
   }
 
   return created;
